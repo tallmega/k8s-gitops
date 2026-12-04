@@ -436,7 +436,10 @@ spec:
     extract: '$1'
   policy:
     semver:
-      range: '>= 6.2.0 < 1000.0.0'
+      # 8.12.1 tag was published on Docker Hub 2026-12-04 with no platform
+      # images ("no match for platform in manifest"); drop the exclusion once
+      # a newer tag exists.
+      range: '>= 6.2.0 < 1000.0.0 != 8.12.1'
 ---
 apiVersion: image.toolkit.fluxcd.io/v1
 kind: ImagePolicy
@@ -690,7 +693,8 @@ spec:
     extract: '$version'
   policy:
     semver:
-      range: '>= 8.0.0 < 9.0.0'
+      # 8.12.1 published 2026-12-04 with no platform images; see redis policy above.
+      range: '>= 8.0.0 < 9.0.0 != 8.12.1'
 ---
 apiVersion: image.toolkit.fluxcd.io/v1
 kind: ImagePolicy
