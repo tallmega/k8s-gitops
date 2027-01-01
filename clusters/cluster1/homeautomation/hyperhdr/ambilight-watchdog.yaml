@@ -17,13 +17,16 @@ data:
     (developer.samsung.com FAQ, "Application Testing", Q7: "intended platform behavior").
     This loop runs in the cluster next to HyperHDR:
       - fetches the standalone sdb binary from download.tizen.org at start (no Tizen Studio);
-      - waits for the TV's sdb port to open;
-      - if the package is missing from `applist`, installs the .tpk mounted at TPK and launches it;
-      - if HyperHDR reports no FLATBUFSERVER source for a while, launches it again.
+      - polls fast (POLL_DOWN_SECONDS) while the TV is off so power-on is noticed within seconds;
+      - the moment the sdb port opens: connects, installs the .tpk mounted at TPK if `applist` lacks
+        it, and launches it (retrying every poll until sdb accepts the connection);
+      - afterwards, if HyperHDR reports no FLATBUFSERVER source for NO_SOURCE_SECONDS, launches it
+        again; if the launch reports the same pid as last time the service is already running and
+        the next relaunch is deferred by RUNNING_BACKOFF_SECONDS to keep the log quiet.
     The TV only accepts sdb from its configured "Host PC IP", so the pod must egress from one fixed
     node (nodeSelector in the manifest) and that node's IP must be set on the TV.
     """
-    import json, os, socket, subprocess, sys, time, urllib.request, zipfile
+    import json, os, re, socket, subprocess, sys, time, urllib.request, zipfile
     
     TV = os.environ.get("TV_HOST", "10.10.10.206")
     TV_PORT = int(os.environ.get("TV_PORT", "26101"))
@@ -33,7 +36,9 @@ data:
     HYPERHDR_PORT = int(os.environ.get("HYPERHDR_JSON_PORT", "19444"))
     SDB_URL = os.environ.get("SDB_URL", "https://download.tizen.org/sdk/tizenstudio/official/binary/sdb_4.2.36_ubuntu-64.zip")
     POLL = int(os.environ.get("POLL_SECONDS", "20"))
+    POLL_DOWN = int(os.environ.get("POLL_DOWN_SECONDS", "5"))
     NO_SOURCE_RELAUNCH = int(os.environ.get("NO_SOURCE_SECONDS", "90"))
+    RUNNING_BACKOFF = int(os.environ.get("RUNNING_BACKOFF_SECONDS", "600"))
     WORK = os.environ.get("WORK_DIR", "/work")
     SDB = os.path.join(WORK, "sdb")
     SERIAL = f"{TV}:{TV_PORT}"
@@ -108,14 +113,31 @@ data:
         return ok
     
     def launch():
+        """Returns the launched pid (str) or None."""
         out = run(["-s", SERIAL, "shell", "0", "execute", APP], timeout=30)
         log("execute:", out.strip().replace("\n", " | ")[-200:])
-        return "successfully launched" in out
+        m = re.search(r"pid\s*=\s*(\d+)", out)
+        return m.group(1) if ("successfully launched" in out and m) else None
+    
+    def ensure_running():
+        """connect -> install if missing -> launch. Returns (ok, pid)."""
+        if not connect():
+            return False, None
+        inst = installed()
+        if inst is False:
+            log("package missing on TV (removed at power-off); reinstalling")
+            inst = install()
+        if not inst:
+            return False, None
+        return True, launch()
     
     def main():
         fetch_sdb()
         tv_was_up = False
+        pending_boot = False      # port open but we have not yet managed to connect+launch
         last_launch = 0.0
+        last_pid = None
+        next_relaunch_ok = 0.0    # earliest time a no-source relaunch is allowed
         no_source_since = None
         log(f"watching TV {SERIAL}, app {APP}, HyperHDR {HYPERHDR}:{HYPERHDR_PORT}")
         while True:
@@ -124,28 +146,42 @@ data:
                 if tv_was_up:
                     log("TV sdb port closed (standby?)")
                 tv_was_up = False
+                pending_boot = False
                 no_source_since = None
-                time.sleep(POLL)
+                time.sleep(POLL_DOWN)
                 continue
-            if not tv_was_up:
-                log("TV sdb port open")
-                tv_was_up = True
-            has_source = hyperhdr_has_tv_source()
             now = time.time()
+            if not tv_was_up:
+                log("TV sdb port open; installing/launching now")
+                tv_was_up = True
+                pending_boot = True
+            if pending_boot:
+                ok, pid = ensure_running()
+                if ok:
+                    pending_boot = False
+                    last_launch = now
+                    last_pid = pid
+                    next_relaunch_ok = now + NO_SOURCE_RELAUNCH
+                    no_source_since = None
+                else:
+                    time.sleep(POLL_DOWN)   # sdbd not ready yet; retry quickly
+                    continue
+            has_source = hyperhdr_has_tv_source()
             if has_source:
                 no_source_since = None
             elif has_source is False and no_source_since is None:
                 no_source_since = now
             need_launch = has_source is False and no_source_since is not None and now - no_source_since >= NO_SOURCE_RELAUNCH
-            if need_launch and now - last_launch >= NO_SOURCE_RELAUNCH:
-                if connect():
-                    inst = installed()
-                    if inst is False:
-                        log("package missing on TV (removed at power-off); reinstalling")
-                        inst = install()
-                    if inst:
-                        launch()
-                        last_launch = now
+            if need_launch and now >= next_relaunch_ok:
+                ok, pid = ensure_running()
+                if ok:
+                    last_launch = now
+                    if pid is not None and pid == last_pid:
+                        # same pid: service already running, nothing is playing; stop nagging it
+                        next_relaunch_ok = now + RUNNING_BACKOFF
+                    else:
+                        next_relaunch_ok = now + NO_SOURCE_RELAUNCH
+                    last_pid = pid
             time.sleep(POLL)
     
     if __name__ == "__main__":
@@ -184,6 +220,7 @@ spec:
         app.kubernetes.io/name: ambilight-watchdog
       annotations:
         tizenlighting/tpk-sha256: 15c729696adbcba413e32c26c49e6e83d8b21d3b8441c378df85d33c8f9b542d
+        tizenlighting/script-sha256: 3afcb6f0f97d8860bfeb13c6b7e1c552d97484e9587e4deb729a7f37fd718851
     spec:
       nodeSelector:
         kubernetes.io/hostname: talos1
