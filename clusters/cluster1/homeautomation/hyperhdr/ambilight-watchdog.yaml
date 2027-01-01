@@ -39,6 +39,7 @@ data:
     POLL_DOWN = int(os.environ.get("POLL_DOWN_SECONDS", "5"))
     NO_SOURCE_RELAUNCH = int(os.environ.get("NO_SOURCE_SECONDS", "90"))
     RUNNING_BACKOFF = int(os.environ.get("RUNNING_BACKOFF_SECONDS", "600"))
+    WLED = os.environ.get("WLED_HOST", "")   # optional: unfreeze WLED segments left frozen after a stream
     WORK = os.environ.get("WORK_DIR", "/work")
     SDB = os.path.join(WORK, "sdb")
     SERIAL = f"{TV}:{TV_PORT}"
@@ -90,6 +91,27 @@ data:
         except Exception as e:
             log("hyperhdr query failed:", e)
             return None
+    
+    def wled_unfreeze_if_idle():
+        """WLED freezes its main segment while HyperHDR streams. If HyperHDR's state snapshot/restore
+        re-applies that flag after the stream ends, the segment stays frozen on a black frame. When no
+        stream is active, clear any frozen flags so WLED's own effect runs again."""
+        if not WLED:
+            return
+        try:
+            info = json.load(urllib.request.urlopen(f"http://{WLED}/json/info", timeout=4))
+            if info.get("live"):
+                return
+            state = json.load(urllib.request.urlopen(f"http://{WLED}/json/state", timeout=4))
+            frozen = [seg["id"] for seg in state.get("seg", []) if seg.get("frz")]
+            if not frozen:
+                return
+            body = json.dumps({"seg": [{"id": i, "frz": False} for i in frozen]}).encode()
+            req = urllib.request.Request(f"http://{WLED}/json/state", data=body, headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=4).read()
+            log("WLED: unfroze segments", frozen, "(no stream active)")
+        except Exception as e:
+            log("WLED check failed:", e)
     
     def connect():
         out = run(["connect", TV], timeout=30)
@@ -148,6 +170,8 @@ data:
                 tv_was_up = False
                 pending_boot = False
                 no_source_since = None
+                if int(time.time()) % POLL < POLL_DOWN:
+                    wled_unfreeze_if_idle()
                 time.sleep(POLL_DOWN)
                 continue
             now = time.time()
@@ -167,6 +191,8 @@ data:
                     time.sleep(POLL_DOWN)   # sdbd not ready yet; retry quickly
                     continue
             has_source = hyperhdr_has_tv_source()
+            if has_source is False:
+                wled_unfreeze_if_idle()
             if has_source:
                 no_source_since = None
             elif has_source is False and no_source_since is None:
@@ -220,7 +246,7 @@ spec:
         app.kubernetes.io/name: ambilight-watchdog
       annotations:
         tizenlighting/tpk-sha256: 15c729696adbcba413e32c26c49e6e83d8b21d3b8441c378df85d33c8f9b542d
-        tizenlighting/script-sha256: 3afcb6f0f97d8860bfeb13c6b7e1c552d97484e9587e4deb729a7f37fd718851
+        tizenlighting/script-sha256: bf6b14388699678a70d2241f9a52756e5532533f1d363652a84f81eb64747520
     spec:
       nodeSelector:
         kubernetes.io/hostname: talos1
@@ -237,6 +263,8 @@ spec:
               value: /tpk/ambilight.tpk
             - name: TV_HOST
               value: "10.10.10.206"
+            - name: WLED_HOST
+              value: "10.10.10.179"
             - name: HYPERHDR_HOST
               value: hyperhdr.default.svc.cluster.local
             - name: TZ
